@@ -1,0 +1,134 @@
+# 8.x — Addons système K8S — MetalLB
+
+---
+
+## Architecture — comment ça s'articule
+
+Trois rôles distincts, à ne jamais confondre :
+
+- **VM Mirror** : héberge le **registre Docker** (images des composants) et le **dépôt Helm** (charts `.tgz`). Rien ne s'exécute ici, elle sert uniquement de source pour les deux autres.
+- **VM PIC** : c'est de là que le playbook Ansible **se lance**. Elle contient les projets `bundle/` + `deploy-<composant>/`, exécute `ansible-playbook`, et pilote le cluster via `kubectl`/`helm`.
+- **Cluster K8S** : reçoit les instructions du playbook (créer les objets, déployer le Helm release), et **doit pouvoir joindre le Mirror** pour tirer les images Docker (`kubelet` → registre Mirror) et le chart Helm (`helm` → dépôt Mirror).
+
+**Conséquence pratique** : si le déploiement échoue avec des erreurs de type `ImagePullBackOff`, `no such host`, ou `connection refused` vers le registre/dépôt, ce n'est presque jamais un problème du composant lui-même (MetalLB, cert-manager, etc.) — c'est un problème de connectivité réseau entre le **Cluster** et le **Mirror**. Toujours vérifier ce chemin en premier.
+
+---
+
+## 1️⃣ Déploiement
+
+### Sur la VM PIC
+
+Se placer dans le dossier de l'environnement concerné :
+
+```bash
+cd <env>/lumia/addons-k8s/metallb/deploy-metallb
+```
+
+Lancer la commande de déploiement des CRDs, puis du composant :
+
+```bash
+ansible-playbook playbook-crds.yml
+ansible-playbook playbook.yml
+```
+
+> Si erreur `Invalid kube-config file. No configuration found.` : ajouter `become: true` dans le playbook, le kubeconfig valide (`/etc/kubernetes/admin.conf`) n'étant lisible que par `root` sur le nœud cible.
+
+---
+
+## 2️⃣ Vérifications
+
+### Sur un nœud control-plane
+
+**Ressources metallb-system**
+
+```bash
+kubectl get pods -n metallb-system
+```
+
+Les pods doivent être en état `Running` (1 controller + 1 speaker par nœud).
+
+**Pools IP et annonces L2**
+
+```bash
+kubectl get ipaddresspools.metallb.io -A
+kubectl get l2advertisements.metallb.io -A
+```
+
+**CRDs installées**
+
+```bash
+kubectl get crd | grep metallb
+```
+
+9 CRDs attendues (`ipaddresspools`, `l2advertisements`, `bgppeers`, `bgpadvertisements`, `communities`, `bfdprofiles`, `configurationstates`, `servicebgpstatuses`, `servicel2statuses`).
+
+---
+
+## 3️⃣ Test fonctionnel (recommandé avant de considérer le composant validé)
+
+```bash
+kubectl create deployment nginx-test --image=<registre-mirror>/library/nginx:alpine --port=80
+kubectl expose deployment nginx-test --port=80 --type=LoadBalancer
+kubectl get svc nginx-test
+```
+
+Vérifier que l'`EXTERNAL-IP` est bien attribuée (dans la plage du pool ciblé) et que :
+
+```bash
+kubectl get endpoints nginx-test
+curl http://<EXTERNAL-IP>
+```
+
+répond bien avec la page nginx. Si `Endpoints` reste vide (`<unset>`), ce n'est **pas** un problème MetalLB — vérifier l'image du pod (`kubectl describe pod`).
+
+Nettoyage :
+
+```bash
+kubectl delete deployment nginx-test
+kubectl delete svc nginx-test
+```
+
+---
+
+## Contenu playbook
+
+### `playbook-crds.yml`
+
+Rôle unique : applique les 9 CRDs MetalLB en `server-side apply`, gérées **hors du cycle de vie Helm** (jamais supprimées par un `helm uninstall` accidentel).
+
+### `playbook.yml`
+
+| Tâche | Description |
+|---|---|
+| Create namespace | Crée `metallb-system` |
+| Add Helm repository | Ajoute le dépôt Helm pointant vers la **VM Mirror** |
+| Render values | Génère `values-metallb.yaml` à partir du template, avec le **registre Mirror** en repository des images |
+| Deploy via Helm | Installe le chart MetalLB (controller + speaker DaemonSet) |
+| Verify pods Running | Attend que tous les pods soient opérationnels |
+| Apply IPAddressPools | Crée les pools d'IP (ex. `admin-pool`, `primary-pool`) |
+| Apply L2Advertisements | Active l'annonce L2 pour chaque pool |
+
+---
+
+## Variables clés (`group_vars/all.yml`)
+
+| Variable | Rôle |
+|---|---|
+| `registry` | Adresse du registre Docker sur la **VM Mirror** |
+| `helm_repo_url` | Adresse du dépôt Helm sur la **VM Mirror** |
+| `metallb_admin_pool_range` | Plage IP du pool admin (`autoAssign: false`, allocation explicite via annotation) |
+| `metallb_primary_pool_range` | Plage IP du pool primary (`autoAssign: true`, allocation automatique) |
+
+---
+
+## Basculer un service existant vers un autre pool
+
+```bash
+kubectl delete svc <nom-service>
+kubectl expose deployment <nom-deployment> --port=<port> --type=LoadBalancer --name=<nom-service>
+kubectl annotate service <nom-service> metallb.io/loadBalancerIPs=<ip-du-nouveau-pool>
+```
+
+> Modifier l'annotation seule sur un service déjà exposé ne déclenche **pas** de réattribution — il faut recréer le service, ou passer par un cycle `ClusterIP` → `LoadBalancer`.
+
+⚠️ Avec `externalTrafficPolicy: Local`, seul le speaker du nœud **hébergeant le pod backend** annonce l'IP. Si ce nœud n'a pas de route vers le sous-réseau du pool ciblé, l'annonce échoue silencieusement. Vérifier avec `kubectl get pods -o wide` sur quel nœud tourne le pod, et confirmer que ce nœud a accès au bon réseau.
